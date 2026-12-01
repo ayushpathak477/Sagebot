@@ -1,0 +1,99 @@
+"""LangGraph workflow assembly and execution runner for Sagebot."""
+
+from typing import Literal
+import uuid
+from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import END, START, StateGraph
+
+from sagebot.nodes import (
+    ask_continue_node,
+    ask_quiz_node,
+    ask_topic_node,
+    display_grade_node,
+    display_summary_node,
+    execute_search_node,
+    generate_quiz_node,
+    grade_quiz_node,
+    plan_search_node,
+    reset_state_node,
+    summarize_node,
+)
+from sagebot.state import SagebotState
+
+
+def route_after_session(state: SagebotState) -> Literal["restart", "exit"]:
+    """Decide whether to wipe state for a new topic or end the session."""
+    return "restart" if state.get("continue_session", False) else "exit"
+
+
+def create_initial_state() -> SagebotState:
+    """Return a clean initial state dictionary for starting Sagebot."""
+    return {
+        "messages": [],
+        "topic": "",
+        "search_results": "",
+        "summary": "",
+        "quiz_question": "",
+        "patient_answer": "",
+        "grade_feedback": "",
+        "continue_session": True,
+    }
+
+
+def build_graph(with_memory: bool = True):
+    """Assemble and compile the Sagebot LangGraph workflow."""
+    builder = StateGraph(SagebotState)
+
+    # Register single-responsibility nodes
+    builder.add_node("ask_topic", ask_topic_node)
+    builder.add_node("plan_search", plan_search_node)
+    builder.add_node("execute_search", execute_search_node)
+    builder.add_node("summarize", summarize_node)
+    builder.add_node("display_summary", display_summary_node)
+    builder.add_node("generate_quiz", generate_quiz_node)
+    builder.add_node("ask_quiz", ask_quiz_node)
+    builder.add_node("grade_quiz", grade_quiz_node)
+    builder.add_node("display_grade", display_grade_node)
+    builder.add_node("ask_continue", ask_continue_node)
+    builder.add_node("reset_state", reset_state_node)
+
+    # Wire sequential workflow edges
+    builder.add_edge(START, "ask_topic")
+    builder.add_edge("ask_topic", "plan_search")
+    builder.add_edge("plan_search", "execute_search")
+    builder.add_edge("execute_search", "summarize")
+    builder.add_edge("summarize", "display_summary")
+    builder.add_edge("display_summary", "generate_quiz")
+    builder.add_edge("generate_quiz", "ask_quiz")
+    builder.add_edge("ask_quiz", "grade_quiz")
+    builder.add_edge("grade_quiz", "display_grade")
+    builder.add_edge("display_grade", "ask_continue")
+
+    # Conditional branch: loop back through privacy reset or exit
+    builder.add_conditional_edges(
+        "ask_continue",
+        route_after_session,
+        {
+            "restart": "reset_state",
+            "exit": END,
+        },
+    )
+    builder.add_edge("reset_state", "ask_topic")
+
+    checkpointer = MemorySaver() if with_memory else None
+    return builder.compile(checkpointer=checkpointer)
+
+
+def run_sagebot(session_id: str | None = None) -> dict:
+    """Launch an interactive Sagebot session and return the final state."""
+    graph = build_graph(with_memory=True)
+    thread_id = session_id or f"sagebot-{uuid.uuid4().hex[:8]}"
+    config = {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": 100,
+    }
+    return graph.invoke(create_initial_state(), config=config)
+
+
+if __name__ == "__main__":
+    run_sagebot()
