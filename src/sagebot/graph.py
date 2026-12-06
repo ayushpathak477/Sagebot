@@ -17,8 +17,14 @@ from sagebot.nodes import (
     plan_search_node,
     reset_state_node,
     summarize_node,
+    validate_topic_node,
 )
 from sagebot.state import SagebotState
+
+
+def route_after_validation(state: SagebotState) -> Literal["valid", "invalid"]:
+    """Send health-related topics on to search; send anything else back to the topic prompt."""
+    return "valid" if state.get("topic_valid", False) else "invalid"
 
 
 def route_after_session(state: SagebotState) -> Literal["restart", "exit"]:
@@ -31,6 +37,7 @@ def create_initial_state() -> SagebotState:
     return {
         "messages": [],
         "topic": "",
+        "topic_valid": False,
         "search_results": "",
         "summary": "",
         "quiz_question": "",
@@ -46,6 +53,7 @@ def build_graph(with_memory: bool = True):
 
     # Register single-responsibility nodes
     builder.add_node("ask_topic", ask_topic_node)
+    builder.add_node("validate_topic", validate_topic_node)
     builder.add_node("plan_search", plan_search_node)
     builder.add_node("execute_search", execute_search_node)
     builder.add_node("summarize", summarize_node)
@@ -59,7 +67,7 @@ def build_graph(with_memory: bool = True):
 
     # Wire sequential workflow edges
     builder.add_edge(START, "ask_topic")
-    builder.add_edge("ask_topic", "plan_search")
+    builder.add_edge("ask_topic", "validate_topic")
     builder.add_edge("plan_search", "execute_search")
     builder.add_edge("execute_search", "summarize")
     builder.add_edge("summarize", "display_summary")
@@ -68,6 +76,16 @@ def build_graph(with_memory: bool = True):
     builder.add_edge("ask_quiz", "grade_quiz")
     builder.add_edge("grade_quiz", "display_grade")
     builder.add_edge("display_grade", "ask_continue")
+
+    # Conditional branch: only health-related topics proceed to search
+    builder.add_conditional_edges(
+        "validate_topic",
+        route_after_validation,
+        {
+            "valid": "plan_search",
+            "invalid": "ask_topic",
+        },
+    )
 
     # Conditional branch: loop back through privacy reset or exit
     builder.add_conditional_edges(
@@ -84,8 +102,16 @@ def build_graph(with_memory: bool = True):
     return builder.compile(checkpointer=checkpointer)
 
 
+def print_welcome_banner() -> None:
+    """Greet the patient once at the start of a session."""
+    print("\n" + "=" * 60)
+    print("Welcome to Sagebot — Your Patient Education Assistant")
+    print("=" * 60)
+
+
 def run_sagebot(session_id: str | None = None) -> dict:
     """Launch an interactive Sagebot session and return the final state."""
+    print_welcome_banner()
     graph = build_graph(with_memory=True)
     thread_id = session_id or f"sagebot-{uuid.uuid4().hex[:8]}"
     config = {

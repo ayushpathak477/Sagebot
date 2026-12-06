@@ -1,23 +1,26 @@
 """Single-responsibility LangGraph nodes for the Sagebot workflow."""
 
 import json
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    HumanMessage,
+    RemoveMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from sagebot.config import get_llm, get_search_tool
 from sagebot.prompts import (
     GRADING_SYSTEM_PROMPT,
     QUIZ_SYSTEM_PROMPT,
     SEARCH_SYSTEM_PROMPT,
     SUMMARY_SYSTEM_PROMPT,
+    TOPIC_VALIDATION_SYSTEM_PROMPT,
 )
 from sagebot.state import SagebotState, build_reset_payload
 
 
 def ask_topic_node(state: SagebotState) -> dict:
     """Ask the patient what health topic or medical condition they want to learn about."""
-    print("\n" + "=" * 60)
-    print("Welcome to Sagebot — Your Patient Education Assistant")
-    print("=" * 60)
-
     topic = ""
     while not topic:
         topic = input("What health topic or medical condition would you like to learn about? ").strip()
@@ -28,6 +31,33 @@ def ask_topic_node(state: SagebotState) -> dict:
         "topic": topic,
         "messages": [HumanMessage(content=f"I would like to learn about: {topic}")],
     }
+
+
+def validate_topic_node(state: SagebotState) -> dict:
+    """Check that the requested topic is health-related before spending a search on it."""
+    llm = get_llm(temperature=0.0)
+    prompt_messages = [
+        SystemMessage(content=TOPIC_VALIDATION_SYSTEM_PROMPT),
+        HumanMessage(content=f"<patient_input>{state['topic']}</patient_input>"),
+    ]
+    response = llm.invoke(prompt_messages)
+    verdict = str(response.content).strip().upper()
+
+    if verdict.startswith("VALID"):
+        return {"topic_valid": True}
+
+    print(
+        f"\nSorry, '{state['topic']}' doesn't look like a health or medical topic. "
+        "Sagebot can explain conditions, symptoms, medications, treatments, and other health topics."
+    )
+    # Drop the rejected request from history so it never reaches later nodes
+    last_message = state["messages"][-1] if state["messages"] else None
+    removals = (
+        [RemoveMessage(id=last_message.id)]
+        if last_message is not None and getattr(last_message, "id", None)
+        else []
+    )
+    return {"topic_valid": False, "topic": "", "messages": removals}
 
 
 def plan_search_node(state: SagebotState) -> dict:

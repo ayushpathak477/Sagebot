@@ -14,7 +14,9 @@ Sagebot is a stateful, interactive LangGraph workflow that helps patients unders
 ```mermaid
 flowchart TD
     START([START]) --> ask_topic
-    ask_topic --> plan_search
+    ask_topic --> validate_topic
+    validate_topic -- "health topic" --> plan_search
+    validate_topic -- "not health-related" --> ask_topic
     plan_search --> execute_search
     execute_search --> summarize
     summarize --> display_summary

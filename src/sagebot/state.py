@@ -10,6 +10,7 @@ class SagebotState(TypedDict):
 
     messages: Annotated[list[BaseMessage], add_messages]
     topic: str
+    topic_valid: bool
     search_results: str
     summary: str
     quiz_question: str
@@ -31,6 +32,7 @@ def build_reset_payload(messages: list[BaseMessage]) -> dict:
     return {
         "messages": removals,
         "topic": "",
+        "topic_valid": False,
         "search_results": "",
         "summary": "",
         "quiz_question": "",

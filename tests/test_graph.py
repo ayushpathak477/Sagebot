@@ -2,7 +2,13 @@
 
 from langchain_core.messages import AIMessage, HumanMessage
 from sagebot import nodes
-from sagebot.graph import build_graph, create_initial_state, route_after_session
+from sagebot.graph import (
+    build_graph,
+    create_initial_state,
+    route_after_session,
+    route_after_validation,
+)
+from sagebot.prompts import TOPIC_VALIDATION_SYSTEM_PROMPT
 from sagebot.state import build_reset_payload
 
 
@@ -22,6 +28,9 @@ class FakeBoundLLM:
         )
 
 
+NON_HEALTH_TOPICS = {"best pizza in new york", "asdfgh"}
+
+
 class FakeLLM:
     """Stub LLM returning deterministic responses based on node temperature."""
 
@@ -33,6 +42,9 @@ class FakeLLM:
 
     def invoke(self, messages):
         prompt_text = messages[-1].content
+        if messages[0].content == TOPIC_VALIDATION_SYSTEM_PROMPT:
+            topic = prompt_text.removeprefix("<patient_input>").removesuffix("</patient_input>")
+            return AIMessage(content="INVALID" if topic.lower() in NON_HEALTH_TOPICS else "VALID")
         if self.temperature == 0.2:
             topic_line = prompt_text.splitlines()[0]
             return AIMessage(
@@ -77,6 +89,14 @@ def test_route_after_session():
     assert route_after_session(state) == "exit"
 
 
+def test_route_after_validation():
+    state = create_initial_state()
+    assert route_after_validation(state) == "invalid"
+
+    state["topic_valid"] = True
+    assert route_after_validation(state) == "valid"
+
+
 def test_build_reset_payload_wipes_messages_and_fields():
     messages = [
         HumanMessage(content="Secret patient condition", id="msg-1"),
@@ -98,6 +118,7 @@ def test_graph_contains_expected_nodes():
     node_names = set(graph.get_graph().nodes.keys())
     expected_nodes = {
         "ask_topic",
+        "validate_topic",
         "plan_search",
         "execute_search",
         "summarize",
@@ -146,3 +167,42 @@ def test_full_two_topic_workflow_resets_state_for_privacy(monkeypatch):
     assert "Type 2 Diabetes" not in final_state["summary"]
     assert "Type 2 Diabetes" not in all_message_text
     assert "Asthma" in all_message_text
+
+
+def test_non_health_topic_is_rejected_and_reprompted(monkeypatch):
+    """Unrelated input must not be searched or summarized; the patient is asked again."""
+    user_inputs = iter(
+        [
+            "best pizza in New York",  # Rejected: not health-related
+            "asdfgh",                  # Rejected: gibberish
+            "Migraine",                # Accepted
+            "",                        # Ready for quiz
+            "Headache triggers.",      # Answer
+            "no",                      # Exit session
+        ]
+    )
+    searched_queries = []
+
+    class RecordingSearchTool(FakeSearchTool):
+        def invoke(self, query: str):
+            searched_queries.append(query)
+            return super().invoke(query)
+
+    monkeypatch.setattr("builtins.input", lambda _: next(user_inputs))
+    monkeypatch.setattr(nodes, "get_llm", lambda temperature=0.2: FakeLLM(temperature=temperature))
+    monkeypatch.setattr(nodes, "get_search_tool", lambda max_results=4: RecordingSearchTool())
+
+    graph = build_graph(with_memory=True)
+    final_state = graph.invoke(
+        create_initial_state(),
+        config={"configurable": {"thread_id": "pytest-topic-validation"}, "recursion_limit": 100},
+    )
+
+    assert final_state["topic"] == "Migraine"
+    assert final_state["topic_valid"] is True
+    assert len(searched_queries) == 1
+
+    all_message_text = " ".join(str(m.content) for m in final_state["messages"])
+    assert "pizza" not in all_message_text.lower()
+    assert "asdfgh" not in all_message_text
+    assert "pizza" not in final_state["summary"].lower()
