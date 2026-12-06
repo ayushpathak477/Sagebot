@@ -95,5 +95,13 @@ def run_sagebot(session_id: str | None = None) -> dict:
     return graph.invoke(create_initial_state(), config=config)
 
 
+def main() -> None:
+    """CLI entry point for running Sagebot from the terminal."""
+    try:
+        run_sagebot()
+    except KeyboardInterrupt:
+        print("\nSession ended. Goodbye!")
+
+
 if __name__ == "__main__":
-    run_sagebot()
+    main()
