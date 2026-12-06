@@ -74,36 +74,77 @@ def plan_search_node(state: SagebotState) -> dict:
     return {"messages": [ai_msg]}
 
 
+def _usable_results(raw_results) -> list[dict]:
+    """Keep only well-formed Tavily hits that have a URL and real text content.
+
+    The tool returns an error string instead of a list when a search fails,
+    so anything that is not a list is treated as no results.
+    """
+    if not isinstance(raw_results, list):
+        return []
+    return [
+        result
+        for result in raw_results
+        if isinstance(result, dict)
+        and result.get("url")
+        and str(result.get("content", "")).strip()
+    ]
+
+
 def execute_search_node(state: SagebotState) -> dict:
-    """Execute the Tavily tool call requested by the LLM and store the raw results."""
+    """Execute the Tavily tool call requested by the LLM and store numbered sources."""
     search_tool = get_search_tool(max_results=4)
     last_message = state["messages"][-1]
 
-    tool_messages = []
-    collected_snippets = []
-
     if isinstance(last_message, AIMessage) and last_message.tool_calls:
-        for call in last_message.tool_calls:
-            query = call["args"].get("query", state["topic"])
-            raw_results = search_tool.invoke(query)
-            formatted = json.dumps(raw_results, indent=2)
-            collected_snippets.append(formatted)
-            tool_messages.append(
-                ToolMessage(content=formatted, tool_call_id=call["id"])
-            )
+        searches = [
+            (call["id"], call["args"].get("query", state["topic"]))
+            for call in last_message.tool_calls
+        ]
     else:
         # Fallback in case the model skips emitting a structured tool call
-        raw_results = search_tool.invoke(f"{state['topic']} reputable medical overview")
-        formatted = json.dumps(raw_results, indent=2)
-        collected_snippets.append(formatted)
+        searches = [("fallback_tavily_call", f"{state['topic']} medical overview")]
+
+    tool_messages = []
+    sources = []
+    seen_urls = set()
+    for call_id, query in searches:
+        results = _usable_results(search_tool.invoke(query))
         tool_messages.append(
-            ToolMessage(content=formatted, tool_call_id="fallback_tavily_call")
+            ToolMessage(content=json.dumps(results, indent=2), tool_call_id=call_id)
         )
+        for result in results:
+            if result["url"] in seen_urls:
+                continue
+            seen_urls.add(result["url"])
+            sources.append(
+                {
+                    "title": str(result.get("title") or result["url"]).strip(),
+                    "url": result["url"],
+                    "content": str(result["content"]).strip(),
+                }
+            )
+
+    # Numbered blocks let the summarizer keep track of where each fact came from
+    search_results = "\n\n".join(
+        f"Source {number}: {source['title']}\nURL: {source['url']}\n{source['content']}"
+        for number, source in enumerate(sources, start=1)
+    )
 
     return {
-        "search_results": "\n\n".join(collected_snippets),
+        "search_results": search_results,
+        "sources": [{"title": s["title"], "url": s["url"]} for s in sources],
         "messages": tool_messages,
     }
+
+
+def no_results_node(state: SagebotState) -> dict:
+    """Tell the patient nothing reliable was found and clear the attempt before asking again."""
+    print(
+        f"\nSorry, I couldn't find information about '{state['topic']}' from trusted medical sources. "
+        "Try rephrasing it or using a more common name for the condition."
+    )
+    return build_reset_payload(state.get("messages", []))
 
 
 def summarize_node(state: SagebotState) -> dict:
@@ -114,8 +155,8 @@ def summarize_node(state: SagebotState) -> dict:
         HumanMessage(
             content=(
                 f"Health Topic: {state['topic']}\n\n"
-                f"Tavily Search Results:\n{state['search_results']}\n\n"
-                "Please write a 3-4 paragraph patient-friendly summary using ONLY the search results above."
+                f"Search Results:\n{state['search_results']}\n\n"
+                "Please write a 3-4 paragraph patient-friendly summary using ONLY the sources above."
             )
         ),
     ]
@@ -134,6 +175,9 @@ def display_summary_node(state: SagebotState) -> dict:
     print(f"Health Summary: {state['topic']}")
     print("-" * 60)
     print(state["summary"])
+    print("\nSources:")
+    for source in state.get("sources", []):
+        print(f"  - {source['title']}\n    {source['url']}")
     print("-" * 60)
 
     input("\nTake your time reading. Press Enter when you are ready for a quick comprehension check...")

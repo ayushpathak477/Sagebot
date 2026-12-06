@@ -1,10 +1,11 @@
 """Unit and workflow tests for Sagebot."""
 
 from langchain_core.messages import AIMessage, HumanMessage
-from sagebot import nodes
+from sagebot import config, nodes
 from sagebot.graph import (
     build_graph,
     create_initial_state,
+    route_after_search,
     route_after_session,
     route_after_validation,
 )
@@ -97,6 +98,69 @@ def test_route_after_validation():
     assert route_after_validation(state) == "valid"
 
 
+def test_route_after_search():
+    state = create_initial_state()
+    assert route_after_search(state) == "empty"
+
+    state["sources"] = [{"title": "Overview", "url": "https://www.mayoclinic.org/x"}]
+    assert route_after_search(state) == "found"
+
+
+def test_search_tool_is_limited_to_trusted_medical_domains(monkeypatch):
+    monkeypatch.setenv("TAVILY_API_KEY", "tvly-test")
+    monkeypatch.setattr(config, "load_environment", lambda: None)
+
+    tool = config.get_search_tool(max_results=3)
+
+    assert tool.include_domains == config.TRUSTED_MEDICAL_DOMAINS
+    assert tool.exclude_domains == config.EXCLUDED_RESEARCH_DOMAINS
+    assert tool.max_results == 3
+
+
+def test_execute_search_numbers_and_dedupes_sources(monkeypatch):
+    class DuplicateSearchTool:
+        def invoke(self, query: str):
+            return [
+                {"title": "Asthma - Mayo Clinic", "url": "https://www.mayoclinic.org/asthma", "content": "Airways narrow."},
+                {"title": "Asthma - Mayo Clinic", "url": "https://www.mayoclinic.org/asthma", "content": "Airways narrow."},
+                {"title": "Empty page", "url": "https://www.cdc.gov/empty", "content": "   "},
+                {"url": "https://medlineplus.gov/asthma.html", "content": "Asthma causes wheezing."},
+            ]
+
+    monkeypatch.setattr(nodes, "get_search_tool", lambda max_results=4: DuplicateSearchTool())
+    state = create_initial_state()
+    state["topic"] = "Asthma"
+    state["messages"] = [FakeBoundLLM().invoke([])]
+
+    update = nodes.execute_search_node(state)
+
+    assert [s["url"] for s in update["sources"]] == [
+        "https://www.mayoclinic.org/asthma",
+        "https://medlineplus.gov/asthma.html",
+    ]
+    # A result without a title falls back to its URL
+    assert update["sources"][1]["title"] == "https://medlineplus.gov/asthma.html"
+    assert update["search_results"].startswith("Source 1: Asthma - Mayo Clinic")
+    assert "Source 2: https://medlineplus.gov/asthma.html" in update["search_results"]
+    assert "Empty page" not in update["search_results"]
+
+
+def test_failed_search_string_counts_as_no_sources(monkeypatch):
+    class FailingSearchTool:
+        def invoke(self, query: str):
+            return "HTTPError('432 Client Error')"
+
+    monkeypatch.setattr(nodes, "get_search_tool", lambda max_results=4: FailingSearchTool())
+    state = create_initial_state()
+    state["topic"] = "Asthma"
+    state["messages"] = [FakeBoundLLM().invoke([])]
+
+    update = nodes.execute_search_node(state)
+
+    assert update["sources"] == []
+    assert update["search_results"] == ""
+
+
 def test_build_reset_payload_wipes_messages_and_fields():
     messages = [
         HumanMessage(content="Secret patient condition", id="msg-1"),
@@ -107,6 +171,7 @@ def test_build_reset_payload_wipes_messages_and_fields():
     assert len(payload["messages"]) == 2
     assert payload["topic"] == ""
     assert payload["search_results"] == ""
+    assert payload["sources"] == []
     assert payload["summary"] == ""
     assert payload["quiz_question"] == ""
     assert payload["patient_answer"] == ""
@@ -121,6 +186,7 @@ def test_graph_contains_expected_nodes():
         "validate_topic",
         "plan_search",
         "execute_search",
+        "no_results",
         "summarize",
         "display_summary",
         "generate_quiz",
@@ -206,3 +272,60 @@ def test_non_health_topic_is_rejected_and_reprompted(monkeypatch):
     assert "pizza" not in all_message_text.lower()
     assert "asdfgh" not in all_message_text
     assert "pizza" not in final_state["summary"].lower()
+
+
+def test_topic_with_no_trusted_results_is_reprompted(monkeypatch, capsys):
+    """An empty search must not be summarized; the patient is told and asked for another topic."""
+    user_inputs = iter(
+        [
+            "Obscure Syndrome X",  # Valid topic, but no trusted results
+            "Migraine",            # Accepted and found
+            "",                    # Ready for quiz
+            "Headache triggers.",  # Answer
+            "no",                  # Exit session
+        ]
+    )
+    summarized_inputs = []
+
+    class EmptyThenFoundSearchTool(FakeSearchTool):
+        def invoke(self, query: str):
+            return [] if not summarized_inputs and "obscure" in query.lower() else super().invoke(query)
+
+    class TopicQueryBoundLLM:
+        def invoke(self, messages):
+            topic = messages[-1].content.removeprefix("Find reliable medical information about: ")
+            return AIMessage(
+                content="",
+                tool_calls=[{"name": "tavily_search_results_json", "args": {"query": topic}, "id": "call_1"}],
+            )
+
+    class RecordingLLM(FakeLLM):
+        def bind_tools(self, tools):
+            return TopicQueryBoundLLM()
+
+        def invoke(self, messages):
+            if self.temperature == 0.2:
+                summarized_inputs.append(messages[-1].content)
+            return super().invoke(messages)
+
+    monkeypatch.setattr("builtins.input", lambda _: next(user_inputs))
+    monkeypatch.setattr(nodes, "get_llm", lambda temperature=0.2: RecordingLLM(temperature=temperature))
+    monkeypatch.setattr(nodes, "get_search_tool", lambda max_results=4: EmptyThenFoundSearchTool())
+
+    graph = build_graph(with_memory=True)
+    final_state = graph.invoke(
+        create_initial_state(),
+        config={"configurable": {"thread_id": "pytest-no-results"}, "recursion_limit": 100},
+    )
+
+    output = capsys.readouterr().out
+    assert "couldn't find information about 'Obscure Syndrome X'" in output
+    assert "Sources:" in output
+    assert "https://www.mayoclinic.org/example" in output
+
+    # Only the successful topic reached the summarizer, and the failed attempt left no trace
+    assert len(summarized_inputs) == 1
+    assert "Migraine" in summarized_inputs[0]
+    assert final_state["topic"] == "Migraine"
+    all_message_text = " ".join(str(m.content) for m in final_state["messages"])
+    assert "Obscure" not in all_message_text

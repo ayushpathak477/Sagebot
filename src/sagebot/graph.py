@@ -14,6 +14,7 @@ from sagebot.nodes import (
     execute_search_node,
     generate_quiz_node,
     grade_quiz_node,
+    no_results_node,
     plan_search_node,
     reset_state_node,
     summarize_node,
@@ -25,6 +26,11 @@ from sagebot.state import SagebotState
 def route_after_validation(state: SagebotState) -> Literal["valid", "invalid"]:
     """Send health-related topics on to search; send anything else back to the topic prompt."""
     return "valid" if state.get("topic_valid", False) else "invalid"
+
+
+def route_after_search(state: SagebotState) -> Literal["found", "empty"]:
+    """Only summarize when trusted sources came back; otherwise ask for a new topic."""
+    return "found" if state.get("sources") else "empty"
 
 
 def route_after_session(state: SagebotState) -> Literal["restart", "exit"]:
@@ -39,6 +45,7 @@ def create_initial_state() -> SagebotState:
         "topic": "",
         "topic_valid": False,
         "search_results": "",
+        "sources": [],
         "summary": "",
         "quiz_question": "",
         "patient_answer": "",
@@ -56,6 +63,7 @@ def build_graph(with_memory: bool = True):
     builder.add_node("validate_topic", validate_topic_node)
     builder.add_node("plan_search", plan_search_node)
     builder.add_node("execute_search", execute_search_node)
+    builder.add_node("no_results", no_results_node)
     builder.add_node("summarize", summarize_node)
     builder.add_node("display_summary", display_summary_node)
     builder.add_node("generate_quiz", generate_quiz_node)
@@ -69,7 +77,6 @@ def build_graph(with_memory: bool = True):
     builder.add_edge(START, "ask_topic")
     builder.add_edge("ask_topic", "validate_topic")
     builder.add_edge("plan_search", "execute_search")
-    builder.add_edge("execute_search", "summarize")
     builder.add_edge("summarize", "display_summary")
     builder.add_edge("display_summary", "generate_quiz")
     builder.add_edge("generate_quiz", "ask_quiz")
@@ -86,6 +93,17 @@ def build_graph(with_memory: bool = True):
             "invalid": "ask_topic",
         },
     )
+
+    # Conditional branch: summarize only when trusted sources were found
+    builder.add_conditional_edges(
+        "execute_search",
+        route_after_search,
+        {
+            "found": "summarize",
+            "empty": "no_results",
+        },
+    )
+    builder.add_edge("no_results", "ask_topic")
 
     # Conditional branch: loop back through privacy reset or exit
     builder.add_conditional_edges(

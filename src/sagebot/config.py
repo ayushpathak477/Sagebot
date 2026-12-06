@@ -9,6 +9,29 @@ from langchain_community.tools.tavily_search import TavilySearchResults
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 ENV_PATH = PROJECT_ROOT / "config.env"
 
+# Tavily only returns pages from these sites (subdomains included), so every
+# summary is built from established medical authorities rather than the open web.
+TRUSTED_MEDICAL_DOMAINS = [
+    "mayoclinic.org",
+    "clevelandclinic.org",
+    "hopkinsmedicine.org",
+    "medlineplus.gov",
+    "nih.gov",
+    "cancer.gov",
+    "cdc.gov",
+    "who.int",
+    "nhs.uk",
+    "heart.org",
+]
+
+# nih.gov also hosts PubMed and PubMed Central research papers; they are reliable
+# but written for clinicians, so keep NIH results to its patient-facing pages.
+EXCLUDED_RESEARCH_DOMAINS = [
+    "pubmed.ncbi.nlm.nih.gov",
+    "pmc.ncbi.nlm.nih.gov",
+    "ncbi.nlm.nih.gov",
+]
+
 
 def load_environment() -> None:
     """Load API credentials from config.env and verify required keys exist."""
@@ -30,9 +53,13 @@ def get_llm(model_name: str = "openai/gpt-oss-120b", temperature: float = 0.2) -
 
 
 def get_search_tool(max_results: int = 4) -> TavilySearchResults:
-    """Return the LangChain community Tavily search tool configured for medical queries."""
+    """Return the LangChain community Tavily search tool limited to trusted medical sites."""
     load_environment()
-    return TavilySearchResults(max_results=max_results)
+    return TavilySearchResults(
+        max_results=max_results,
+        include_domains=TRUSTED_MEDICAL_DOMAINS,
+        exclude_domains=EXCLUDED_RESEARCH_DOMAINS,
+    )
 
 
 if __name__ == "__main__":
