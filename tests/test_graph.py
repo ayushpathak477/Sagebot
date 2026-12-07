@@ -6,6 +6,7 @@ from sagebot.graph import (
     build_graph,
     create_initial_state,
     route_after_search,
+    route_after_search_failure,
     route_after_session,
     route_after_validation,
 )
@@ -102,8 +103,30 @@ def test_route_after_search():
     state = create_initial_state()
     assert route_after_search(state) == "empty"
 
+    state["search_error"] = "HTTPError('401 Client Error: Unauthorized')"
+    assert route_after_search(state) == "error"
+
+    # Sources win: if one search worked, a failure in another call is ignored
     state["sources"] = [{"title": "Overview", "url": "https://www.mayoclinic.org/x"}]
     assert route_after_search(state) == "found"
+
+
+def test_route_after_search_failure():
+    state = create_initial_state()
+    assert route_after_search_failure(state) == "retry"
+
+    state["continue_session"] = False
+    assert route_after_search_failure(state) == "exit"
+
+
+def test_classify_search_error():
+    unauthorized = "HTTPError('401 Client Error: Unauthorized for url: https://api.tavily.com/search')"
+    assert nodes.classify_search_error(unauthorized) == "auth"
+    assert nodes.classify_search_error("HTTPError('403 Client Error: Forbidden')") == "auth"
+    assert nodes.classify_search_error("HTTPError('432 Client Error')") == "limit"
+    assert nodes.classify_search_error("HTTPError('429 Client Error: Too Many Requests')") == "limit"
+    network = "ConnectionError(MaxRetryError('Failed to establish a new connection'))"
+    assert nodes.classify_search_error(network) == "other"
 
 
 def test_search_tool_is_limited_to_trusted_medical_domains(monkeypatch):
@@ -145,7 +168,7 @@ def test_execute_search_numbers_and_dedupes_sources(monkeypatch):
     assert "Empty page" not in update["search_results"]
 
 
-def test_failed_search_string_counts_as_no_sources(monkeypatch):
+def test_failed_search_is_recorded_as_an_error_not_as_no_sources(monkeypatch):
     class FailingSearchTool:
         def invoke(self, query: str):
             return "HTTPError('432 Client Error')"
@@ -159,6 +182,24 @@ def test_failed_search_string_counts_as_no_sources(monkeypatch):
 
     assert update["sources"] == []
     assert update["search_results"] == ""
+    assert update["search_error"] == "HTTPError('432 Client Error')"
+    assert "Search failed" in update["messages"][0].content
+
+
+def test_search_tool_exception_is_recorded_as_an_error(monkeypatch):
+    class RaisingSearchTool:
+        def invoke(self, query: str):
+            raise ConnectionError("network unreachable")
+
+    monkeypatch.setattr(nodes, "get_search_tool", lambda max_results=4: RaisingSearchTool())
+    state = create_initial_state()
+    state["topic"] = "Asthma"
+    state["messages"] = [FakeBoundLLM().invoke([])]
+
+    update = nodes.execute_search_node(state)
+
+    assert update["sources"] == []
+    assert "network unreachable" in update["search_error"]
 
 
 def test_build_reset_payload_wipes_messages_and_fields():
@@ -172,6 +213,7 @@ def test_build_reset_payload_wipes_messages_and_fields():
     assert payload["topic"] == ""
     assert payload["search_results"] == ""
     assert payload["sources"] == []
+    assert payload["search_error"] == ""
     assert payload["summary"] == ""
     assert payload["quiz_question"] == ""
     assert payload["patient_answer"] == ""
@@ -187,6 +229,7 @@ def test_graph_contains_expected_nodes():
         "plan_search",
         "execute_search",
         "no_results",
+        "search_failed",
         "summarize",
         "display_summary",
         "generate_quiz",
@@ -329,3 +372,98 @@ def test_topic_with_no_trusted_results_is_reprompted(monkeypatch, capsys):
     assert final_state["topic"] == "Migraine"
     all_message_text = " ".join(str(m.content) for m in final_state["messages"])
     assert "Obscure" not in all_message_text
+
+
+def test_invalid_search_key_explains_the_problem_and_ends_session(monkeypatch, capsys):
+    """A rejected key fails for every topic, so Sagebot says so and stops instead of re-prompting."""
+    user_inputs = iter(["Asthma"])  # Only one prompt should ever be shown
+    summarized = []
+
+    class UnauthorizedSearchTool:
+        def invoke(self, query: str):
+            return "HTTPError('401 Client Error: Unauthorized for url: https://api.tavily.com/search')"
+
+    class RecordingLLM(FakeLLM):
+        def invoke(self, messages):
+            if self.temperature == 0.2:
+                summarized.append(messages[-1].content)
+            return super().invoke(messages)
+
+    monkeypatch.setattr("builtins.input", lambda _: next(user_inputs))
+    monkeypatch.setattr(nodes, "get_llm", lambda temperature=0.2: RecordingLLM(temperature=temperature))
+    monkeypatch.setattr(nodes, "get_search_tool", lambda max_results=4: UnauthorizedSearchTool())
+
+    graph = build_graph(with_memory=True)
+    final_state = graph.invoke(
+        create_initial_state(),
+        config={"configurable": {"thread_id": "pytest-bad-key"}, "recursion_limit": 100},
+    )
+
+    output = capsys.readouterr().out
+    assert "rejected Sagebot's API key" in output
+    assert "TAVILY_API_KEY" in output
+    assert "couldn't find information" not in output
+    assert summarized == []
+    assert final_state["continue_session"] is False
+    assert final_state["messages"] == []
+
+
+def test_used_up_search_quota_explains_the_problem_and_ends_session(monkeypatch, capsys):
+    user_inputs = iter(["Asthma"])
+
+    class QuotaSearchTool:
+        def invoke(self, query: str):
+            return "HTTPError('432 Client Error')"
+
+    monkeypatch.setattr("builtins.input", lambda _: next(user_inputs))
+    monkeypatch.setattr(nodes, "get_llm", lambda temperature=0.2: FakeLLM(temperature=temperature))
+    monkeypatch.setattr(nodes, "get_search_tool", lambda max_results=4: QuotaSearchTool())
+
+    graph = build_graph(with_memory=True)
+    final_state = graph.invoke(
+        create_initial_state(),
+        config={"configurable": {"thread_id": "pytest-quota"}, "recursion_limit": 100},
+    )
+
+    output = capsys.readouterr().out
+    assert "usage limit has been reached" in output
+    assert "couldn't find information" not in output
+    assert final_state["continue_session"] is False
+
+
+def test_temporary_search_failure_asks_for_topic_again(monkeypatch, capsys):
+    """A network hiccup may clear up, so the patient is asked again and can finish the session."""
+    user_inputs = iter(
+        [
+            "Asthma",              # Search fails with a network error
+            "Asthma",              # Retry succeeds
+            "",                    # Ready for quiz
+            "Airway symptoms.",    # Answer
+            "no",                  # Exit session
+        ]
+    )
+    calls = []
+
+    class FlakySearchTool(FakeSearchTool):
+        def invoke(self, query: str):
+            calls.append(query)
+            if len(calls) == 1:
+                return "ConnectionError(MaxRetryError('Failed to establish a new connection'))"
+            return super().invoke(query)
+
+    monkeypatch.setattr("builtins.input", lambda _: next(user_inputs))
+    monkeypatch.setattr(nodes, "get_llm", lambda temperature=0.2: FakeLLM(temperature=temperature))
+    monkeypatch.setattr(nodes, "get_search_tool", lambda max_results=4: FlakySearchTool())
+
+    graph = build_graph(with_memory=True)
+    final_state = graph.invoke(
+        create_initial_state(),
+        config={"configurable": {"thread_id": "pytest-flaky"}, "recursion_limit": 100},
+    )
+
+    output = capsys.readouterr().out
+    assert "couldn't be reached just now" in output
+    assert "couldn't find information" not in output
+    assert len(calls) == 2
+    assert "Grade: A" in final_state["grade_feedback"]
+    assert final_state["search_error"] == ""

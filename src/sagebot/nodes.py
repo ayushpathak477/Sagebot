@@ -1,6 +1,7 @@
 """Single-responsibility LangGraph nodes for the Sagebot workflow."""
 
 import json
+import re
 from langchain_core.messages import (
     AIMessage,
     HumanMessage,
@@ -74,14 +75,8 @@ def plan_search_node(state: SagebotState) -> dict:
     return {"messages": [ai_msg]}
 
 
-def _usable_results(raw_results) -> list[dict]:
-    """Keep only well-formed Tavily hits that have a URL and real text content.
-
-    The tool returns an error string instead of a list when a search fails,
-    so anything that is not a list is treated as no results.
-    """
-    if not isinstance(raw_results, list):
-        return []
+def _usable_results(raw_results: list) -> list[dict]:
+    """Keep only well-formed Tavily hits that have a URL and real text content."""
     return [
         result
         for result in raw_results
@@ -108,8 +103,23 @@ def execute_search_node(state: SagebotState) -> dict:
     tool_messages = []
     sources = []
     seen_urls = set()
+    errors = []
     for call_id, query in searches:
-        results = _usable_results(search_tool.invoke(query))
+        # The Tavily tool catches its own failures (bad key, quota, network) and
+        # returns the error as text instead of a list, so check the type explicitly.
+        try:
+            raw_results = search_tool.invoke(query)
+        except Exception as exc:
+            raw_results = repr(exc)
+        if not isinstance(raw_results, list):
+            error_text = str(raw_results)
+            errors.append(error_text)
+            tool_messages.append(
+                ToolMessage(content=f"Search failed: {error_text}", tool_call_id=call_id)
+            )
+            continue
+
+        results = _usable_results(raw_results)
         tool_messages.append(
             ToolMessage(content=json.dumps(results, indent=2), tool_call_id=call_id)
         )
@@ -134,8 +144,52 @@ def execute_search_node(state: SagebotState) -> dict:
     return {
         "search_results": search_results,
         "sources": [{"title": s["title"], "url": s["url"]} for s in sources],
+        "search_error": errors[0] if errors else "",
         "messages": tool_messages,
     }
+
+
+def classify_search_error(error_text: str) -> str:
+    """Sort a failed search into 'auth' (bad key), 'limit' (rate limit or quota), or 'other'."""
+    lowered = error_text.lower()
+    if re.search(r"\b(401|403)\b", error_text) or "unauthorized" in lowered or "forbidden" in lowered:
+        return "auth"
+    if re.search(r"\b(429|432|433)\b", error_text) or "limit" in lowered or "quota" in lowered:
+        return "limit"
+    return "other"
+
+
+def search_failed_node(state: SagebotState) -> dict:
+    """Explain why the search service failed, then end the session or ask for a topic again.
+
+    A bad key or a used-up quota will fail for every topic, so the session ends
+    with instructions. Anything else (such as a network problem) may be temporary,
+    so the patient is asked for a topic again.
+    """
+    error_text = state.get("search_error", "")
+    kind = classify_search_error(error_text)
+    reset = build_reset_payload(state.get("messages", []))
+
+    if kind == "auth":
+        print(
+            "\nThe medical search service rejected Sagebot's API key, so no topic can be searched right now.\n"
+            "Check that TAVILY_API_KEY in config.env is correct, then start Sagebot again."
+        )
+        return {**reset, "continue_session": False}
+
+    if kind == "limit":
+        print(
+            "\nThe medical search service's usage limit has been reached, so no topic can be searched right now.\n"
+            "Wait a minute, or check your plan at https://app.tavily.com, then start Sagebot again."
+        )
+        return {**reset, "continue_session": False}
+
+    short_error = error_text if len(error_text) <= 150 else error_text[:147] + "..."
+    print(
+        "\nSorry, the medical search service couldn't be reached just now. Please try again.\n"
+        f"(Details: {short_error})"
+    )
+    return reset
 
 
 def no_results_node(state: SagebotState) -> dict:

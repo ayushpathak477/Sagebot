@@ -13,6 +13,7 @@ class SagebotState(TypedDict):
     topic_valid: bool
     search_results: str
     sources: list[dict]
+    search_error: str
     summary: str
     quiz_question: str
     patient_answer: str
@@ -36,6 +37,7 @@ def build_reset_payload(messages: list[BaseMessage]) -> dict:
         "topic_valid": False,
         "search_results": "",
         "sources": [],
+        "search_error": "",
         "summary": "",
         "quiz_question": "",
         "patient_answer": "",

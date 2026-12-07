@@ -17,6 +17,7 @@ from sagebot.nodes import (
     no_results_node,
     plan_search_node,
     reset_state_node,
+    search_failed_node,
     summarize_node,
     validate_topic_node,
 )
@@ -28,9 +29,18 @@ def route_after_validation(state: SagebotState) -> Literal["valid", "invalid"]:
     return "valid" if state.get("topic_valid", False) else "invalid"
 
 
-def route_after_search(state: SagebotState) -> Literal["found", "empty"]:
-    """Only summarize when trusted sources came back; otherwise ask for a new topic."""
-    return "found" if state.get("sources") else "empty"
+def route_after_search(state: SagebotState) -> Literal["found", "error", "empty"]:
+    """Summarize when trusted sources came back; otherwise report a failed or empty search."""
+    if state.get("sources"):
+        return "found"
+    if state.get("search_error"):
+        return "error"
+    return "empty"
+
+
+def route_after_search_failure(state: SagebotState) -> Literal["retry", "exit"]:
+    """Ask for another topic after a temporary failure; end the session if it cannot recover."""
+    return "retry" if state.get("continue_session", False) else "exit"
 
 
 def route_after_session(state: SagebotState) -> Literal["restart", "exit"]:
@@ -46,6 +56,7 @@ def create_initial_state() -> SagebotState:
         "topic_valid": False,
         "search_results": "",
         "sources": [],
+        "search_error": "",
         "summary": "",
         "quiz_question": "",
         "patient_answer": "",
@@ -64,6 +75,7 @@ def build_graph(with_memory: bool = True):
     builder.add_node("plan_search", plan_search_node)
     builder.add_node("execute_search", execute_search_node)
     builder.add_node("no_results", no_results_node)
+    builder.add_node("search_failed", search_failed_node)
     builder.add_node("summarize", summarize_node)
     builder.add_node("display_summary", display_summary_node)
     builder.add_node("generate_quiz", generate_quiz_node)
@@ -94,16 +106,26 @@ def build_graph(with_memory: bool = True):
         },
     )
 
-    # Conditional branch: summarize only when trusted sources were found
+    # Conditional branch: summarize only when trusted sources were found, and keep
+    # a failed search (bad key, quota, network) separate from a genuinely empty one
     builder.add_conditional_edges(
         "execute_search",
         route_after_search,
         {
             "found": "summarize",
+            "error": "search_failed",
             "empty": "no_results",
         },
     )
     builder.add_edge("no_results", "ask_topic")
+    builder.add_conditional_edges(
+        "search_failed",
+        route_after_search_failure,
+        {
+            "retry": "ask_topic",
+            "exit": END,
+        },
+    )
 
     # Conditional branch: loop back through privacy reset or exit
     builder.add_conditional_edges(

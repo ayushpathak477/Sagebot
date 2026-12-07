@@ -12,6 +12,7 @@ Sagebot is a stateful, interactive LangGraph workflow that helps patients unders
 - **Reputable Medical Search:** Uses LLM tool-calling with the LangChain community Tavily search tool, limited by `include_domains` to trusted medical sites (Mayo Clinic, Cleveland Clinic, Johns Hopkins, MedlinePlus, NIH, CDC, WHO, NHS, and others listed in `config.py`).
 - **Grounded Summarization:** Translates the numbered search results into a 3–4 paragraph patient-friendly explanation based strictly on retrieved content. The summary stays clean prose, and the sources it came from are listed underneath it.
 - **No-Results Handling:** If no trusted source covers a topic, Sagebot says so and asks for another topic instead of summarizing nothing.
+- **Clear Search Errors:** A failed search is reported separately from an empty one. A rejected Tavily key or a used-up quota ends the session with instructions to fix it; a temporary problem such as a network error asks for the topic again.
 - **Comprehension Check & Cited Grading:** Generates a single open-ended question from the summary, grades the patient's answer (`A`–`F`), and quotes supporting phrases from the summary.
 - **Privacy-Safe Session Loop:** Allows patients to explore multiple topics in one run while completely wiping prior messages and health fields between topics.
 
@@ -27,6 +28,9 @@ flowchart TD
     execute_search -- "sources found" --> summarize
     execute_search -- "no trusted sources" --> no_results
     no_results --> ask_topic
+    execute_search -- "search failed" --> search_failed
+    search_failed -- "temporary error" --> ask_topic
+    search_failed -- "bad key / quota used up" --> END
     summarize --> display_summary
     display_summary --> generate_quiz
     generate_quiz --> ask_quiz
@@ -153,6 +157,9 @@ This sends one test message to Groq and one search to Tavily to confirm your key
 ## Troubleshooting
 
 - **`Missing required environment variables`:** `config.env` is missing, misnamed, or one of the keys is empty. It must be in the project root, next to `pyproject.toml`.
+- **"The medical search service rejected Sagebot's API key":** the Tavily key in `config.env` is wrong. Copy it again from [app.tavily.com/home](https://app.tavily.com/home), check there are no extra spaces or missing quotes, then start Sagebot again.
+- **"The medical search service's usage limit has been reached":** your Tavily plan's monthly searches are used up (the free plan includes 1,000), or you searched too quickly. Wait a minute, or check your usage at [app.tavily.com](https://app.tavily.com).
+- **A traceback ending in `AuthenticationError` or `401` right after you enter a topic:** the Groq key in `config.env` is wrong. Copy it again from [console.groq.com/keys](https://console.groq.com/keys).
 - **`Rate limit reached` (error 429) from Groq:** the free tier allows about 8,000 tokens per minute, and each topic uses several model calls. Wait about a minute, then try again.
 - **`Activate` is blocked in PowerShell:** use `uv run sage` instead, or allow local scripts with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
 - **`sage` is not recognized:** run `uv sync` again, and make sure the virtual environment is activated (or use `uv run sage`).
